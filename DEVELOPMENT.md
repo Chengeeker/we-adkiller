@@ -1,5 +1,19 @@
 # 维护与验证记录
 
+## 2026-11-04：精简公开使用说明
+
+- 按用户要求，README 仅保留用途、基本操作、DLL/备份选择、运行时依赖和必要限制，移除逐项验收叙述及底层定位细节。历史结果仍保存在本文，不能因文案简化而扩大功能承诺。
+- 文档修改不涉及程序逻辑；仅检查 Markdown 差异、入口/链接存在及 README 禁用名称和本机路径，不重复运行程序测试。
+
+### 开发检查入口
+
+- DLL 回归：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./tests/Regression.ps1`。
+- 资源实验回归：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./tests/SubscriptionRegression.ps1`。
+- 页面规则：`node tests/PageFilterRegression.cjs`；开屏关闭：`node tests/MiniSplashCloserRegression.cjs`；持续客户端：`node tests/FilterPagesClientRegression.cjs`。
+- 页面测试需要 Playwright 和 Edge，持续客户端另需 ws；可通过 `PLAYWRIGHT_MODULE`、`WS_MODULE` 指定已安装模块，`TEST_BROWSER=chrome` 可选择 Chrome。夹具使用合成页面和本机模拟桥，不访问真实账号数据。
+- DLL 只读定位：`./tools/PatchAds.ps1 -Mode Plan -DllPath '<目标 DLL 的完整路径>'`。运行时状态：`node tools/FilterPages.mjs status`。
+- 辅助程序构建：`./tools/Build-Tools.ps1`，输出在忽略的 `dist` 目录。UI 清理器只操作明确的广告关闭按钮。
+
 ## 2026-11-04：按用户确认接入开屏提前关闭
 
 - 用户明确接受广告提前关闭、内容仍需等待几秒，将验收范围收窄为提前关闭显示。沿用已现场验证的正常 `closeSplashAd` 流程，未重新引入 CSS 隐藏开屏或修改加载/业务回调。

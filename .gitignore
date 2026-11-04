@@ -1,5 +1,6 @@
 backups/
 .local/
+node_modules/
 dist/
 *.exe
 *.pdb

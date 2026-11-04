@@ -108,7 +108,13 @@ internal static class AdCleaner
             AutomationElementCollection nodes;
             try
             {
-                nodes = root.FindAll(TreeScope.Descendants, Condition.TrueCondition);
+                nodes = root.FindAll(TreeScope.Descendants, new AndCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                    new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+                    new PropertyCondition(AutomationElement.IsEnabledProperty, true),
+                    new OrCondition(
+                        new PropertyCondition(AutomationElement.NameProperty, "关闭该广告"),
+                        new PropertyCondition(AutomationElement.NameProperty, "关闭广告"))));
             }
             catch (Exception ex)
             {
@@ -135,6 +141,7 @@ internal static class AdCleaner
 
                 try
                 {
+                    if (element.Current.IsOffscreen || !element.Current.IsEnabled) continue;
                     object patternObject;
                     if (!element.TryGetCurrentPattern(InvokePattern.Pattern, out patternObject))
                     {

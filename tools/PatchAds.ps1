@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('Plan', 'Apply', 'ExtendPage', 'RestorePrevious', 'Restore')]
+    [ValidateSet('Plan', 'Deploy', 'Apply', 'ExtendPage', 'RestorePrevious', 'Restore')]
     [string]$Mode = 'Plan',
     [Parameter(Mandatory = $true)]
     [string]$DllPath,
@@ -59,180 +59,89 @@ function Assert-TargetStopped([string]$Path) {
     }
 }
 
-if (-not (Test-Path -LiteralPath $DllPath -PathType Leaf)) {
-    throw "找不到 DLL: $DllPath"
-}
+
+if (-not (Test-Path -LiteralPath $DllPath -PathType Leaf)) { throw "找不到 DLL: $DllPath" }
 $DllPath = (Resolve-Path -LiteralPath $DllPath).Path
-
-$profile = Get-PatchProfile $DllPath $ExpectedOriginalHash
-$currentHash = $profile.CurrentHash
-$originalBytes = $script:OriginalPatchBytes
-$patchedBytes = $script:PatchedPatchBytes
-$primaryPatchOffsets = $profile.PrimaryPatchOffsets
-$pagePatchOffset = $profile.PagePatchOffset
-$allPatchOffsets = $profile.AllPatchOffsets
-$states = @()
-foreach ($offset in $allPatchOffsets) {
-    $bytes = Read-BytesAt $DllPath $offset
-    $states += (Convert-ToHex $bytes)
-}
-
-Write-Output "DLL: $DllPath"
-Write-Output "SHA256: $currentHash"
-Write-Output "Profile: $($profile.Name)"
-Write-Output "Confidence: $($profile.Confidence)"
-Write-Output "State: $($profile.CurrentState)"
-Write-Output ("Patch offsets: " + (($allPatchOffsets | ForEach-Object { '0x{0:X}' -f $_ }) -join ', '))
-Write-Output ("Current bytes: " + ($states -join ' | '))
-
-if ($Mode -eq 'Plan') {
-    if ($profile.CurrentState -ne 'Original') {
-        throw "当前 DLL 状态为 $($profile.CurrentState)，不是可部署的原版状态；停止计划。"
+$lock = $null
+$temp = $null
+try {
+    if ($Mode -ne 'Plan') {
+        Assert-TargetStopped $DllPath
+        $lock = New-Object System.IO.FileStream ($DllPath + '.adfilter.lock'),
+            ([System.IO.FileMode]::OpenOrCreate), ([System.IO.FileAccess]::ReadWrite),
+            ([System.IO.FileShare]::None), 4096, ([System.IO.FileOptions]::DeleteOnClose)
     }
-    foreach ($offset in $allPatchOffsets) {
-        $bytes = Read-BytesAt $DllPath $offset
-        if (-not (Test-BytesEqual $bytes $originalBytes)) {
-            throw "补丁位置 0x$('{0:X}' -f $offset) 的原始字节不匹配，停止计划。"
+    $currentHash = Get-Sha256 $DllPath
+    if ($Mode -eq 'Restore' -or $Mode -eq 'RestorePrevious') {
+        if (-not $BackupPath) { throw '恢复必须提供 -BackupPath。' }
+        $BackupPath = (Resolve-Path -LiteralPath $BackupPath).Path
+        $backupProfile = Get-PatchProfile $BackupPath ''
+        $desired = if ($Mode -eq 'Restore') { 'Original' } else { 'PrimaryPatched' }
+        if ($backupProfile.CurrentState -ne $desired) { throw '备份字节状态不符合恢复模式。' }
+        if ($ExpectedOriginalHash -and $backupProfile.OriginalHash -ne $ExpectedOriginalHash) {
+            throw '备份与记录的原版哈希不符。'
+        }
+        # A damaged target need not be recognizable: only the known patch bytes may differ.
+        if ((Get-NormalizedHash $DllPath $backupProfile.AllPatchOffsets) -ne $backupProfile.OriginalHash) {
+            throw '目标与备份在补丁位置之外也有差异，拒绝跨版本或损坏文件恢复。'
+        }
+        $rollback = $BackupPath + '.before-restore-' + [guid]::NewGuid().ToString('N')
+        Copy-VerifiedBackup $DllPath $rollback $currentHash
+        Write-Output "ROLLBACK: $rollback"
+        $temp = $DllPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        Copy-VerifiedBackup $BackupPath $temp $backupProfile.CurrentHash
+        Assert-TargetStopped $DllPath
+        Publish-VerifiedFile $temp $DllPath $currentHash $backupProfile.CurrentHash
+        Write-Output "RESTORED: $($backupProfile.CurrentHash)"
+        return
+    }
+
+    $profile = Get-PatchProfile $DllPath ''
+    if ($profile.CurrentHash -ne $currentHash) { throw '文件在检查期间发生变化。' }
+    Write-Output "DLL: $DllPath"
+    Write-Output "Profile: $($profile.Name)"
+    Write-Output "Confidence: $($profile.Confidence)"
+    Write-Output "State: $($profile.CurrentState)"
+    Write-Output ("Patch offsets: " + (($profile.AllPatchOffsets | ForEach-Object { '0x{0:X}' -f $_ }) -join ', '))
+    if ($Mode -eq 'Plan') {
+        if ($profile.CurrentState -ne 'Original') { throw 'Plan 需要未补丁状态。' }
+        Write-Output 'PLAN_OK: 结构定位通过；未修改文件，尚不代表过滤效果已验证。'
+        return
+    }
+    switch ($Mode) {
+        'Apply' {
+            if ($profile.CurrentState -ne 'Original') { throw 'Apply 需要未补丁状态。' }
+            $offsets = $profile.PrimaryPatchOffsets
+            $desired = 'PrimaryPatched'
+        }
+        'ExtendPage' {
+            if ($profile.CurrentState -ne 'PrimaryPatched') { throw 'ExtendPage 需要主补丁状态。' }
+            $offsets = @($profile.PagePatchOffset)
+            $desired = 'ExtendedPatched'
+        }
+        'Deploy' {
+            if ($profile.CurrentState -notin @('Original', 'PrimaryPatched')) { throw '当前状态不可部署。' }
+            $offsets = $profile.AllPatchOffsets
+            $desired = 'ExtendedPatched'
         }
     }
-    Write-Output 'PLAN_OK: 三处位置均已通过自适应校验；未修改文件。'
-    return
-}
-
-if ($Mode -eq 'Apply') {
-    Assert-TargetStopped $DllPath
-    if ($profile.CurrentState -ne 'Original') {
-        throw "当前 DLL 状态为 $($profile.CurrentState)，拒绝修改。"
+    if (-not $BackupPath) {
+        $kind = if ($profile.CurrentState -eq 'Original') { 'original' } else { 'previous' }
+        $BackupPath = Join-Path $PSScriptRoot ("..\backups\" + [guid]::NewGuid().ToString('N') + "\target.dll." + $kind)
     }
-
-    foreach ($offset in $allPatchOffsets) {
-        $bytes = Read-BytesAt $DllPath $offset
-        if (-not (Test-BytesEqual $bytes $originalBytes)) {
-            throw "补丁位置 0x$('{0:X}' -f $offset) 的原始字节不匹配，拒绝修改。"
-        }
-    }
-
-    if ([string]::IsNullOrWhiteSpace($BackupPath)) {
-        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-        $BackupPath = Join-Path $PSScriptRoot ("..\backups\apply-$stamp\target.dll.original")
-    }
-    $backupDirectory = Split-Path -Parent $BackupPath
-    New-Item -ItemType Directory -Path $backupDirectory -Force | Out-Null
-    Copy-Item -LiteralPath $DllPath -Destination $BackupPath -Force
-    if ((Get-Sha256 $BackupPath) -ne $currentHash) {
-        throw '原版备份哈希不一致，拒绝继续修改。'
-    }
-
-    foreach ($offset in $primaryPatchOffsets) {
-        Write-BytesAt $DllPath $offset $patchedBytes
-    }
-    foreach ($offset in $primaryPatchOffsets) {
-        if (-not (Test-BytesEqual (Read-BytesAt $DllPath $offset) $patchedBytes)) {
-            throw "写入后校验失败：0x$('{0:X}' -f $offset)。"
-        }
-    }
-    $afterProfile = Get-PatchProfile $DllPath $currentHash
-    if ($afterProfile.CurrentState -ne 'PrimaryPatched' -or
-        -not (Test-ProfileOffsetsEqual $profile $afterProfile)) {
-        throw '写入后自适应状态校验失败，拒绝报告成功。'
-    }
-    $afterHash = Get-Sha256 $DllPath
-    Write-Output "APPLIED: $afterHash"
+    Copy-VerifiedBackup $DllPath $BackupPath $currentHash
     Write-Output "BACKUP: $BackupPath"
-    return
-}
-
-if ($Mode -eq 'ExtendPage') {
+    $temp = $DllPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    Copy-VerifiedBackup $DllPath $temp $currentHash
+    foreach ($offset in $offsets) { Write-BytesAt $temp $offset $script:PatchedPatchBytes }
+    $after = Get-PatchProfile $temp ''
+    if ($after.CurrentState -ne $desired -or $after.OriginalHash -ne $profile.OriginalHash -or
+        -not (Test-ProfileOffsetsEqual $profile $after)) { throw '临时副本验证失败，目标文件未替换。' }
     Assert-TargetStopped $DllPath
-    if ($profile.CurrentState -ne 'PrimaryPatched') {
-        throw "当前 DLL 状态为 $($profile.CurrentState)，不是前两处补丁状态，拒绝追加页面候选补丁。"
-    }
-
-    foreach ($offset in $primaryPatchOffsets) {
-        if (-not (Test-BytesEqual (Read-BytesAt $DllPath $offset) $patchedBytes)) {
-            throw "当前 DLL 在 0x$('{0:X}' -f $offset) 不是预期的已补丁字节，拒绝追加修改。"
-        }
-    }
-    if (-not (Test-BytesEqual (Read-BytesAt $DllPath $pagePatchOffset) $originalBytes)) {
-        throw "页面候选位置 0x$('{0:X}' -f $pagePatchOffset) 不是预期原始字节，拒绝追加修改。"
-    }
-
-    if ([string]::IsNullOrWhiteSpace($BackupPath)) {
-        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-        $BackupPath = Join-Path $PSScriptRoot ("..\backups\before-page-$stamp\target.dll.previous")
-    }
-    $backupDirectory = Split-Path -Parent $BackupPath
-    New-Item -ItemType Directory -Path $backupDirectory -Force | Out-Null
-    Copy-Item -LiteralPath $DllPath -Destination $BackupPath -Force
-    if ((Get-Sha256 $BackupPath) -ne $currentHash) {
-        throw '追加前备份哈希不一致，拒绝继续修改。'
-    }
-
-    Write-BytesAt $DllPath $pagePatchOffset $patchedBytes
-    if (-not (Test-BytesEqual (Read-BytesAt $DllPath $pagePatchOffset) $patchedBytes)) {
-        throw '页面候选补丁写入后校验失败。'
-    }
-    $afterProfile = Get-PatchProfile $DllPath $profile.OriginalHash
-    if ($afterProfile.CurrentState -ne 'ExtendedPatched' -or
-        -not (Test-ProfileOffsetsEqual $profile $afterProfile)) {
-        throw '追加后自适应状态校验失败，拒绝报告成功。'
-    }
-    $afterHash = Get-Sha256 $DllPath
-    Write-Output "EXTENDED: $afterHash"
-    Write-Output "PREVIOUS_BACKUP: $BackupPath"
-    return
+    Publish-VerifiedFile $temp $DllPath $currentHash $after.CurrentHash
+    Write-Output "APPLIED: $($after.CurrentHash)"
 }
-
-if ($Mode -eq 'RestorePrevious') {
-    Assert-TargetStopped $DllPath
-    if ($profile.CurrentState -ne 'ExtendedPatched') {
-        throw "当前 DLL 状态为 $($profile.CurrentState)，不是完整补丁状态，拒绝撤销页面候选。"
-    }
-    if ([string]::IsNullOrWhiteSpace($BackupPath)) {
-        throw 'RestorePrevious 必须提供 -BackupPath。'
-    }
-    if (-not (Test-Path -LiteralPath $BackupPath -PathType Leaf)) {
-        throw "找不到追加前备份: $BackupPath"
-    }
-    $backupProfile = Get-PatchProfile $BackupPath $profile.OriginalHash
-    if ($backupProfile.CurrentState -ne 'PrimaryPatched' -or
-        -not (Test-ProfileOffsetsEqual $profile $backupProfile)) {
-        throw '追加前备份不是同一补丁 profile 的前两处状态，拒绝恢复。'
-    }
-    Copy-Item -LiteralPath $BackupPath -Destination $DllPath -Force
-    $afterProfile = Get-PatchProfile $DllPath $profile.OriginalHash
-    if ($afterProfile.CurrentState -ne 'PrimaryPatched' -or
-        -not (Test-ProfileOffsetsEqual $profile $afterProfile)) {
-        throw '撤销页面候选补丁后状态不一致。'
-    }
-    return
-}
-
-if ($Mode -eq 'Restore') {
-    Assert-TargetStopped $DllPath
-    if ($profile.CurrentState -ne 'PrimaryPatched' -and $profile.CurrentState -ne 'ExtendedPatched') {
-        throw "当前 DLL 状态为 $($profile.CurrentState)，不是可恢复的补丁状态。"
-    }
-    if ([string]::IsNullOrWhiteSpace($BackupPath)) {
-        throw 'Restore 必须提供 -BackupPath。'
-    }
-    if (-not (Test-Path -LiteralPath $BackupPath -PathType Leaf)) {
-        throw "找不到备份: $BackupPath"
-    }
-    if (-not [string]::IsNullOrWhiteSpace($ExpectedOriginalHash) -and
-        (Get-Sha256 $BackupPath) -ne $ExpectedOriginalHash) {
-        throw '备份哈希与状态记录不一致，拒绝恢复。'
-    }
-    $backupProfile = Get-PatchProfile $BackupPath $ExpectedOriginalHash
-    if ($backupProfile.CurrentState -ne 'Original' -or
-        -not (Test-ProfileOffsetsEqual $profile $backupProfile)) {
-        throw '备份不是同一补丁 profile 的原版状态，拒绝恢复。'
-    }
-    Copy-Item -LiteralPath $BackupPath -Destination $DllPath -Force
-    $afterProfile = Get-PatchProfile $DllPath $ExpectedOriginalHash
-    if ($afterProfile.CurrentState -ne 'Original' -or
-        (Get-Sha256 $DllPath) -ne (Get-Sha256 $BackupPath)) {
-        throw '恢复后自适应状态或哈希不一致。'
-    }
-    return
+finally {
+    try { if ($temp -and (Test-Path -LiteralPath $temp)) { Remove-Item -LiteralPath $temp } }
+    finally { if ($lock) { $lock.Dispose() } }
 }

@@ -65,6 +65,44 @@ function Convert-ToHex([byte[]]$Bytes) {
     return ($Bytes | ForEach-Object { '{0:X2}' -f $_ }) -join ' '
 }
 
+function Get-NormalizedHash([string]$Path, [int64[]]$Offsets) {
+    $data = [System.IO.File]::ReadAllBytes($Path)
+    foreach ($offset in $Offsets) {
+        if ($offset -lt 0 -or $offset + 5 -gt $data.LongLength) { throw '补丁偏移超出文件范围。' }
+        [Array]::Copy($script:OriginalPatchBytes, 0, $data, $offset, 5)
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($data))).Replace('-', '') }
+    finally { $sha.Dispose() }
+}
+
+function Copy-VerifiedBackup([string]$Source, [string]$Destination, [string]$Hash) {
+    $Destination = [System.IO.Path]::GetFullPath($Destination)
+    [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($Destination))
+    # Never overwrite an existing rollback copy.
+    [System.IO.File]::Copy($Source, $Destination, $false)
+    if ((Get-Sha256 $Destination) -ne $Hash) { throw "备份校验失败: $Destination" }
+}
+
+function Publish-VerifiedFile([string]$Temporary, [string]$Target, [string]$BeforeHash, [string]$AfterHash) {
+    if ((Get-Sha256 $Temporary) -ne $AfterHash -or (Get-Sha256 $Target) -ne $BeforeHash) {
+        throw '文件在操作期间发生变化，拒绝替换。'
+    }
+    # Same-volume replacement; unsupported filesystems fail without an in-place write fallback.
+    $attributes = [System.IO.File]::GetAttributes($Target)
+    try {
+        [System.IO.File]::SetAttributes($Temporary, ([System.IO.File]::GetAttributes($Temporary) -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+        if ($attributes -band [System.IO.FileAttributes]::ReadOnly) {
+            [System.IO.File]::SetAttributes($Target, ($attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+        }
+        [System.IO.File]::Replace($Temporary, $Target, [NullString]::Value)
+    }
+    finally {
+        if ([System.IO.File]::Exists($Target)) { [System.IO.File]::SetAttributes($Target, $attributes) }
+    }
+    if ((Get-Sha256 $Target) -ne $AfterHash) { throw '替换后校验失败，请使用保留的备份恢复。' }
+}
+
 function Ensure-ByteScanner {
     if ($null -ne ('AdFilter.ByteScanner' -as [type])) {
         return
@@ -209,7 +247,7 @@ function Get-AdaptiveProfile([string]$Path, [string]$CurrentHash, [string]$Expec
     $primaryOffsets = [int64[]]($candidateOffsets[2], $candidateOffsets[5])
     $pageOffset = [int64]$candidateOffsets[1]
     $state = Get-PatchState (Read-BytesAt $Path $primaryOffsets[0]) (Read-BytesAt $Path $primaryOffsets[1]) (Read-BytesAt $Path $pageOffset)
-    $originalHash = if ($state -eq 'Original') { $CurrentHash } else { $ExpectedOriginalHash }
+    $originalHash = if ($state -eq 'Original') { $CurrentHash } else { Get-NormalizedHash $Path ([int64[]]($primaryOffsets + $pageOffset)) }
     return New-PatchProfile 'Adaptive-structural' $CurrentHash $primaryOffsets $pageOffset $state "$($candidateOffsets.Length) candidates + 5 anchors + shared call target" $originalHash
 }
 
@@ -224,10 +262,10 @@ function Get-PatchProfile([string]$Path, [string]$ExpectedOriginalHash) {
         return New-PatchProfile 'Known-4.1.13.65' $currentHash $script:KnownPrimaryPatchOffsets $script:KnownPagePatchOffset 'Original' 'exact SHA-256' $currentHash
     }
     if ($currentHash -eq $script:KnownPrimaryPatchedHash) {
-        return New-PatchProfile 'Known-4.1.13.65' $currentHash $script:KnownPrimaryPatchOffsets $script:KnownPagePatchOffset 'PrimaryPatched' 'exact SHA-256' $ExpectedOriginalHash
+        return New-PatchProfile 'Known-4.1.13.65' $currentHash $script:KnownPrimaryPatchOffsets $script:KnownPagePatchOffset 'PrimaryPatched' 'exact SHA-256' $script:KnownOriginalHash
     }
     if ($currentHash -eq $script:KnownExtendedPatchedHash) {
-        return New-PatchProfile 'Known-4.1.13.65' $currentHash $script:KnownPrimaryPatchOffsets $script:KnownPagePatchOffset 'ExtendedPatched' 'exact SHA-256' $ExpectedOriginalHash
+        return New-PatchProfile 'Known-4.1.13.65' $currentHash $script:KnownPrimaryPatchOffsets $script:KnownPagePatchOffset 'ExtendedPatched' 'exact SHA-256' $script:KnownOriginalHash
     }
 
     return Get-AdaptiveProfile $resolved $currentHash $ExpectedOriginalHash
@@ -256,7 +294,9 @@ function Test-OriginalBackup([string]$BackupPath, $TargetProfile, [string]$Expec
             return $false
         }
         $backupProfile = Get-PatchProfile $BackupPath $ExpectedOriginalHash
-        return ($backupProfile.CurrentState -eq 'Original' -and (Test-ProfileOffsetsEqual $backupProfile $TargetProfile))
+        return ($backupProfile.CurrentState -eq 'Original' -and
+            $backupProfile.CurrentHash -eq $TargetProfile.OriginalHash -and
+            (Test-ProfileOffsetsEqual $backupProfile $TargetProfile))
     }
     catch {
         return $false

@@ -8,6 +8,11 @@ $script:PatchedPatchBytes = [byte[]](0x31, 0xC0, 0x90, 0x90, 0x90)
 $script:KnownPrimaryPatchOffsets = [int64[]](0x5619AEA, 0x561A41A)
 $script:KnownPagePatchOffset = [int64]0x3C079DA
 $script:KnownAllPatchOffsets = [int64[]]($script:KnownPrimaryPatchOffsets + $script:KnownPagePatchOffset)
+$script:V4219OriginalHash = '10F8A5E56E080EFE249F9F197BC3D2460CB0E08B558B388319449AAA3FE5868B'
+$script:V4219PrimaryHash = 'DEC316A0B68F155C3BA8359B23A7AC332118264F1ABDD8EE933FE0ADCF2590E7'
+$script:V4219ExtendedHash = '3EB0F9914DC5CFCEB4ACB72363CF34BC634C9CA7907C8D289FC805FC09AEE9CE'
+$script:V4219PrimaryOffsets = [int64[]](0x3B8A689, 0x3B8B101)
+$script:V4219PageOffset = [int64]0x3B75B8E
 
 function Get-Sha256([string]$Path) {
     $stream = [System.IO.File]::OpenRead($Path)
@@ -257,6 +262,12 @@ function Get-PatchProfile([string]$Path, [string]$ExpectedOriginalHash) {
     }
     $resolved = (Resolve-Path -LiteralPath $Path).Path
     $currentHash = Get-Sha256 $resolved
+
+    # Exact hashes restrict these offsets to the independently compared 4.2.1.9 build.
+    $v4219State = if ($currentHash -eq $script:V4219OriginalHash) { 'Original' } elseif ($currentHash -eq $script:V4219PrimaryHash) { 'PrimaryPatched' } elseif ($currentHash -eq $script:V4219ExtendedHash) { 'ExtendedPatched' } else { $null }
+    if ($v4219State) {
+        return New-PatchProfile 'Known-4.2.1.9' $currentHash $script:V4219PrimaryOffsets $script:V4219PageOffset $v4219State 'exact SHA-256' $script:V4219OriginalHash
+    }
 
     if ($currentHash -eq $script:KnownOriginalHash) {
         return New-PatchProfile 'Known-4.1.13.65' $currentHash $script:KnownPrimaryPatchOffsets $script:KnownPagePatchOffset 'Original' 'exact SHA-256' $currentHash

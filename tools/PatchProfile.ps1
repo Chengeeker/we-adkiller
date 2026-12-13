@@ -8,11 +8,6 @@ $script:PatchedPatchBytes = [byte[]](0x31, 0xC0, 0x90, 0x90, 0x90)
 $script:KnownPrimaryPatchOffsets = [int64[]](0x5619AEA, 0x561A41A)
 $script:KnownPagePatchOffset = [int64]0x3C079DA
 $script:KnownAllPatchOffsets = [int64[]]($script:KnownPrimaryPatchOffsets + $script:KnownPagePatchOffset)
-$script:V4219OriginalHash = '10F8A5E56E080EFE249F9F197BC3D2460CB0E08B558B388319449AAA3FE5868B'
-$script:V4219PrimaryHash = 'DEC316A0B68F155C3BA8359B23A7AC332118264F1ABDD8EE933FE0ADCF2590E7'
-$script:V4219ExtendedHash = '3EB0F9914DC5CFCEB4ACB72363CF34BC634C9CA7907C8D289FC805FC09AEE9CE'
-$script:V4219PrimaryOffsets = [int64[]](0x3B8A689, 0x3B8B101)
-$script:V4219PageOffset = [int64]0x3B75B8E
 
 function Get-Sha256([string]$Path) {
     $stream = [System.IO.File]::OpenRead($Path)
@@ -108,67 +103,114 @@ function Publish-VerifiedFile([string]$Temporary, [string]$Target, [string]$Befo
     if ((Get-Sha256 $Target) -ne $AfterHash) { throw '替换后校验失败，请使用保留的备份恢复。' }
 }
 
-function Ensure-ByteScanner {
-    if ($null -ne ('AdFilter.ByteScanner' -as [type])) {
-        return
+function Get-X64Sections([byte[]]$Data) {
+    if ($Data.Length -lt 0x100 -or $Data[0] -ne 0x4d -or $Data[1] -ne 0x5a) { throw '不是有效 PE 文件。' }
+    $pe = [int][BitConverter]::ToUInt32($Data, 0x3c)
+    if ($pe -gt $Data.Length - 24 -or [BitConverter]::ToUInt32($Data, $pe) -ne 0x4550 -or
+        [BitConverter]::ToUInt16($Data, $pe + 4) -ne 0x8664) { throw '仅支持结构有效的 x64 PE 文件。' }
+    $count = [BitConverter]::ToUInt16($Data, $pe + 6)
+    $table = $pe + 24 + [BitConverter]::ToUInt16($Data, $pe + 20)
+    if ($count -lt 1 -or $table -gt $Data.Length - $count * 40) { throw 'PE 节表越界。' }
+    for ($i = 0; $i -lt $count; $i++) {
+        $q = $table + $i * 40
+        $raw = [int][BitConverter]::ToUInt32($Data, $q + 20)
+        $size = [int][BitConverter]::ToUInt32($Data, $q + 16)
+        if ($raw -gt $Data.Length - $size) { throw 'PE 节超出文件范围。' }
+        [pscustomobject]@{
+            Name = [Text.Encoding]::ASCII.GetString($Data, $q, 8).TrimEnd([char]0)
+            Rva = [long][BitConverter]::ToUInt32($Data, $q + 12)
+            Raw = $raw
+            End = $raw + $size
+        }
     }
-    Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.Text;
+}
 
-namespace AdFilter {
-    public static class ByteScanner {
-        public static long[] Find(byte[] data, int[] pattern) {
-            var hits = new List<long>();
-            for (int i = 0; i <= data.Length - pattern.Length; i++) {
-                if (pattern[0] >= 0 && data[i] != (byte)pattern[0]) continue;
-                bool ok = true;
-                for (int j = 1; j < pattern.Length; j++) {
-                    if (pattern[j] >= 0 && data[i + j] != (byte)pattern[j]) {
-                        ok = false;
-                        break;
+function Find-SemanticOffsets([byte[]]$Data, [string[]]$Keys) {
+    $sections = @(Get-X64Sections $Data)
+    $text = @($sections | Where-Object Name -CEQ '.text')
+    $pdata = @($sections | Where-Object Name -CEQ '.pdata')
+    if ($text.Count -ne 1 -or $pdata.Count -ne 1) { throw '缺少唯一的 x64 代码节或异常函数表。' }
+    $text = $text[0]
+    $pdata = $pdata[0]
+
+    # Latin-1 is a reversible byte-to-char mapping. Ordinal searches run inside
+    # .NET, with bounded chunks and enough overlap for a key crossing a boundary.
+    $encoding = [Text.Encoding]::GetEncoding(28591)
+    $markers = @('TimelineAdBaseCardCell', 'SnsAdComponentBase')
+    $terms = $markers + $Keys + @($encoding.GetString($script:OriginalPatchBytes), $encoding.GetString($script:PatchedPatchBytes))
+    $overlap = ($terms | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum - 1
+    $found = @{}
+    $references = @{}
+    $candidates = [Collections.Generic.List[int]]::new()
+    $chunk = 32768
+    for ($start = 0; $start -lt $Data.Length; $start += $chunk) {
+        $length = [Math]::Min([int]($chunk + $overlap), $Data.Length - $start)
+        $block = $encoding.GetString($Data, $start, $length)
+        foreach ($term in $terms) {
+            $p = -1
+            while (($p = $block.IndexOf($term, $p + 1, [StringComparison]::Ordinal)) -ge 0 -and $p -lt $chunk) {
+                $raw = $start + $p
+                $end = $raw + $term.Length
+                if ($term -cin $markers) { $found[$term] = $true; break }
+                if ($term -cnotin $Keys) {
+                    if ($raw -ge $text.Raw -and $end -le $text.End) { $candidates.Add($raw) }
+                    continue
+                }
+                # A longer identifier such as ..._supported_freshness is a different key.
+                if (($raw -gt 0 -and [char]$Data[$raw - 1] -cmatch '[a-zA-Z0-9_]') -or
+                    ($end -lt $Data.Length -and [char]$Data[$end] -cmatch '[a-zA-Z0-9_]')) { continue }
+                foreach ($section in $sections) {
+                    if ($raw -ge $section.Raw -and $end -le $section.End) {
+                        $references[($section.Rva + $raw - $section.Raw)] = $term
+                        $found[$term] = $true
+                        break
                     }
                 }
-                if (ok) hits.Add(i);
             }
-            return hits.ToArray();
-        }
-
-        public static bool ContainsAscii(byte[] data, string value) {
-            return Find(data, ToPattern(Encoding.ASCII.GetBytes(value))).Length > 0;
-        }
-
-        private static int[] ToPattern(byte[] bytes) {
-            var result = new int[bytes.Length];
-            for (int i = 0; i < bytes.Length; i++) result[i] = bytes[i];
-            return result;
         }
     }
-}
-'@
-}
-
-function New-AdaptiveSignature([byte[]]$PatchBytes) {
-    return [int[]](
-        0x4C, 0x8B, 0x41, 0xF8, 0x48, 0x83, 0xC1, 0xF8,
-        0x4C, 0x29, 0xC1, 0x48, 0x83, 0xF9, 0x20, 0x73,
-        0x1F, 0x48, 0x83, 0xC0, 0x28, 0x48, 0x89, 0xC2,
-        0x4C, 0x89, 0xC1, 0xE8, -1, -1, -1, -1,
-        $PatchBytes[0], $PatchBytes[1], $PatchBytes[2], $PatchBytes[3], $PatchBytes[4],
-        0x48, 0x81, 0xC4, 0xD0, 0x01, 0x00, 0x00, 0x5F,
-        0x5E, 0x5D, 0xC3
-    )
-}
-
-function Get-AdaptiveCandidateOffsets([byte[]]$Data) {
-    Ensure-ByteScanner
-    $starts = @()
-    foreach ($variant in @($script:OriginalPatchBytes, $script:PatchedPatchBytes)) {
-        $signature = New-AdaptiveSignature $variant
-        $starts += [AdFilter.ByteScanner]::Find($Data, $signature)
+    foreach ($term in ($markers + $Keys)) {
+        if (-not $found[$term]) { throw "缺少自适应语义锚点: $term" }
     }
-    return [int64[]]@($starts | ForEach-Object { [int64]$_ + 32 } | Sort-Object -Unique)
+
+    # IMAGE_RUNTIME_FUNCTION_ENTRY records are sorted by begin RVA. Look up
+    # the function for each decision instead of walking all code for every key.
+    $offsets = @{}
+    $delta = $text.Rva - $text.Raw
+    $entries = [int][Math]::Floor(($pdata.End - $pdata.Raw) / 12)
+    $rip = [regex]'(?=(?:\x0f\x10|[\x48\x4c][\x8b\x8d])[\x05\x0d\x15\x1d\x25\x2d\x35\x3d])'
+    foreach ($offset in $candidates) {
+        $lo = 0
+        $hi = $entries
+        while ($lo -lt $hi) {
+            $mid = ($lo + $hi) -shr 1
+            $q = $pdata.Raw + 12 * $mid
+            $begin = [BitConverter]::ToUInt32($Data, $q)
+            $finish = [BitConverter]::ToUInt32($Data, $q + 4)
+            if ($begin -eq 0 -or $offset + $delta -lt $begin) { $hi = $mid; continue }
+            if ($offset + $delta -ge $finish) { $lo = $mid + 1; continue }
+            $first = $begin - $delta
+            $last = $finish - $delta
+            if ($first -lt $text.Raw -or $last -gt $text.End -or $offset + 5 -gt $last) { break }
+            $body = $encoding.GetString($Data, $first, $last - $first)
+            foreach ($instruction in $rip.Matches($body)) {
+                $pos = $first + $instruction.Index
+                if ($pos + 7 -gt $last) { continue }
+                $target = [long]($pos + $delta + 7 + [BitConverter]::ToInt32($Data, $pos + 3))
+                $key = $references[$target]
+                if (-not $key) { continue }
+                if ($offsets.ContainsKey($key) -and $offsets[$key] -ne $offset) {
+                    throw "语义锚点 '$key' 定位到多个补丁点，拒绝修改。"
+                }
+                $offsets[$key] = $offset
+            }
+            break
+        }
+    }
+    foreach ($key in $Keys) {
+        if (-not $offsets.ContainsKey($key)) { throw "语义锚点 '$key' 未定位到补丁点，拒绝修改。" }
+        $offsets[$key]
+    }
 }
 
 function Get-PatchState([byte[]]$PrimaryA, [byte[]]$PrimaryB, [byte[]]$Page) {
@@ -211,49 +253,15 @@ function New-PatchProfile(
 
 function Get-AdaptiveProfile([string]$Path, [string]$CurrentHash, [string]$ExpectedOriginalHash) {
     $data = [System.IO.File]::ReadAllBytes($Path)
-    $candidateOffsets = Get-AdaptiveCandidateOffsets $data
-    if ($candidateOffsets.Length -lt 10 -or $candidateOffsets.Length -gt 11) {
-        throw "自适应签名候选数量为 $($candidateOffsets.Length)，当前仅支持 10 或 11 个；拒绝修改。"
-    }
-
-    $expectedClusterGaps = [int64[]](0x310, 0x310, 0x310, 0x320, 0x310, 0x310)
-    for ($i = 0; $i -lt $expectedClusterGaps.Length; $i++) {
-        $left = 2 + $i
-        $right = $left + 1
-        if (($candidateOffsets[$right] - $candidateOffsets[$left]) -ne $expectedClusterGaps[$i]) {
-            throw '自适应候选集合的函数间距不匹配，拒绝修改。'
-        }
-    }
-
-    $callTargets = @()
-    foreach ($offset in $candidateOffsets) {
-        $start = [int64]$offset - 32
-        $relative = [BitConverter]::ToInt32($data, [int]($start + 28))
-        $callTargets += [int64]$offset + [int64]$relative
-    }
-    if (@($callTargets | Sort-Object -Unique).Count -ne 1) {
-        throw '自适应候选没有共同的调用目标，拒绝修改。'
-    }
-
-    Ensure-ByteScanner
-    $anchors = @(
-        'clicfg_unified_pc_sns_ad_supported',
-        'clicfg_unified_pc_sns_ad_card_ad_supported',
-        'clicfg_unified_pc_ad_vangogh_page_supported',
-        'TimelineAdBaseCardCell',
-        'SnsAdComponentBase'
-    )
-    foreach ($anchor in $anchors) {
-        if (-not [AdFilter.ByteScanner]::ContainsAscii($data, $anchor)) {
-            throw "缺少自适应语义锚点: $anchor"
-        }
-    }
-
-    $primaryOffsets = [int64[]]($candidateOffsets[2], $candidateOffsets[5])
-    $pageOffset = [int64]$candidateOffsets[1]
+    $keys = @('clicfg_unified_pc_sns_ad_supported', 'clicfg_unified_pc_sns_ad_card_ad_supported',
+        'clicfg_unified_pc_ad_vangogh_page_supported')
+    $locations = @(Find-SemanticOffsets $data $keys)
+    $primaryOffsets = [int64[]]$locations[0..1]
+    $pageOffset = [int64]$locations[2]
+    if (@($primaryOffsets + $pageOffset | Sort-Object -Unique).Count -ne 3) { throw '语义锚点映射到重复补丁点，拒绝修改。' }
     $state = Get-PatchState (Read-BytesAt $Path $primaryOffsets[0]) (Read-BytesAt $Path $primaryOffsets[1]) (Read-BytesAt $Path $pageOffset)
     $originalHash = if ($state -eq 'Original') { $CurrentHash } else { Get-NormalizedHash $Path ([int64[]]($primaryOffsets + $pageOffset)) }
-    return New-PatchProfile 'Adaptive-structural' $CurrentHash $primaryOffsets $pageOffset $state "$($candidateOffsets.Length) candidates + 5 anchors + shared call target" $originalHash
+    return New-PatchProfile 'Adaptive-semantic' $CurrentHash $primaryOffsets $pageOffset $state '3 semantic anchors + unique x64 function patch points' $originalHash
 }
 
 function Get-PatchProfile([string]$Path, [string]$ExpectedOriginalHash) {
@@ -262,12 +270,6 @@ function Get-PatchProfile([string]$Path, [string]$ExpectedOriginalHash) {
     }
     $resolved = (Resolve-Path -LiteralPath $Path).Path
     $currentHash = Get-Sha256 $resolved
-
-    # Exact hashes restrict these offsets to the independently compared 4.2.1.9 build.
-    $v4219State = if ($currentHash -eq $script:V4219OriginalHash) { 'Original' } elseif ($currentHash -eq $script:V4219PrimaryHash) { 'PrimaryPatched' } elseif ($currentHash -eq $script:V4219ExtendedHash) { 'ExtendedPatched' } else { $null }
-    if ($v4219State) {
-        return New-PatchProfile 'Known-4.2.1.9' $currentHash $script:V4219PrimaryOffsets $script:V4219PageOffset $v4219State 'exact SHA-256' $script:V4219OriginalHash
-    }
 
     if ($currentHash -eq $script:KnownOriginalHash) {
         return New-PatchProfile 'Known-4.1.13.65' $currentHash $script:KnownPrimaryPatchOffsets $script:KnownPagePatchOffset 'Original' 'exact SHA-256' $currentHash
@@ -300,10 +302,10 @@ function Test-OriginalBackup([string]$BackupPath, $TargetProfile, [string]$Expec
         return $false
     }
     try {
-        if (-not [string]::IsNullOrWhiteSpace($ExpectedOriginalHash) -and
-            (Get-Sha256 $BackupPath) -ne $ExpectedOriginalHash) {
-            return $false
-        }
+        # A backup must be byte-identical to the normalized original. Reject other
+        # versions before running the more expensive semantic checks.
+        if ($ExpectedOriginalHash -and $ExpectedOriginalHash -ne $TargetProfile.OriginalHash) { return $false }
+        if ((Get-Sha256 $BackupPath) -ne $TargetProfile.OriginalHash) { return $false }
         $backupProfile = Get-PatchProfile $BackupPath $ExpectedOriginalHash
         return ($backupProfile.CurrentState -eq 'Original' -and
             $backupProfile.CurrentHash -eq $TargetProfile.OriginalHash -and

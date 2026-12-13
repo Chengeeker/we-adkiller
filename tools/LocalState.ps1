@@ -103,10 +103,12 @@ function New-LocalBackupPath([string]$LocalDirectory, [string]$Kind) {
         (Get-Date -Format 'yyyyMMdd-HHmmss'), [guid]::NewGuid().ToString('N'), $Kind)
 }
 
-function Find-OriginalBackup([string]$ProjectRoot, $Profile) {
+function Find-OriginalBackup([string]$ProjectRoot, $Profile, [string]$TargetPath) {
+    $length = if ($TargetPath) { (Get-Item -LiteralPath $TargetPath -ErrorAction Stop).Length }
     foreach ($root in @((Join-Path $ProjectRoot '.local\backups'), (Join-Path $ProjectRoot 'backups'))) {
         if (-not (Test-Path -LiteralPath $root)) { continue }
         foreach ($file in (Get-ChildItem -LiteralPath $root -Filter '*.original' -File -Recurse | Sort-Object LastWriteTime -Descending)) {
+            if ($null -ne $length -and $file.Length -ne $length) { continue }
             if (Test-OriginalBackup $file.FullName $Profile '') { return $file.FullName }
         }
     }

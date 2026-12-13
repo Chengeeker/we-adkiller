@@ -2,5 +2,5 @@
 setlocal
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0Deploy.ps1"
 set "exitCode=%ERRORLEVEL%"
-if not "%exitCode%"=="0" pause
+pause
 exit /b %exitCode%
